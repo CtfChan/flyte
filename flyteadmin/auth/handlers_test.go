@@ -532,3 +532,116 @@ func TestUserInfoForwardResponseHander(t *testing.T) {
 	assert.NoError(t, handler(ctx, w, &unrelatedResp))
 	assert.NotContains(t, w.Result().Header, "X-User-Subject")
 }
+
+func TestGetRefreshHandler(t *testing.T) {
+	ctx := context.Background()
+	// These were generated for unit testing only.
+	hashKeyEncoded := "wG4pE1ccdw/pHZ2ml8wrD5VJkOtLPmBpWbKHmezWXktGaFbRoAhXidWs8OpbA3y7N8vyZhz1B1E37+tShWC7gA" //nolint:goconst
+	blockKeyEncoded := "afyABVgGOvWJFxVyOvCWCupoTn6BkNl4SOHmahho16Q"                                           //nolint:goconst
+	cookieSetting := config.CookieSettings{
+		SameSitePolicy: config.SameSiteDefaultMode,
+		Domain:         "default",
+	}
+	cookieManager, err := NewCookieManager(ctx, hashKeyEncoded, blockKeyEncoded, cookieSetting)
+	require.NoError(t, err)
+
+	t.Run("unauthenticated_no_cookies", func(t *testing.T) {
+		mockAuthCtx := mocks.AuthenticationContext{}
+		mockCookieHandler := new(mocks.CookieHandler)
+		mockCookieHandler.EXPECT().RetrieveTokenValues(mock.Anything, mock.Anything).Return("", "", "", errors.New("no cookies"))
+		mockAuthCtx.EXPECT().CookieManager().Return(mockCookieHandler)
+		mockAuthCtx.EXPECT().GetHTTPClient().Return(&http.Client{})
+
+		handler := GetRefreshHandler(ctx, &mockAuthCtx)
+		req, err := http.NewRequest("GET", "/refresh", nil)
+		require.NoError(t, err)
+		w := httptest.NewRecorder()
+		handler(w, req)
+
+		assert.Equal(t, http.StatusUnauthorized, w.Code)
+		assert.Contains(t, w.Body.String(), "unauthenticated")
+	})
+
+	t.Run("no_refresh_token_available", func(t *testing.T) {
+		mockAuthCtx := mocks.AuthenticationContext{}
+		mockCookieHandler := new(mocks.CookieHandler)
+		// Return valid ID token but no refresh token
+		mockCookieHandler.EXPECT().RetrieveTokenValues(mock.Anything, mock.Anything).Return("id_token", "access_token", "", nil)
+		mockAuthCtx.EXPECT().CookieManager().Return(mockCookieHandler)
+		mockAuthCtx.EXPECT().GetHTTPClient().Return(&http.Client{})
+		mockAuthCtx.EXPECT().Options().Return(&config.Config{
+			UserAuth: config.UserAuthConfig{
+				OpenID: config.OpenIDOptions{
+					ClientID: "test-client",
+				},
+			},
+		})
+		// OidcProvider will fail to validate the dummy token, which is expected
+		mockAuthCtx.EXPECT().OidcProvider().Return(nil)
+
+		handler := GetRefreshHandler(ctx, &mockAuthCtx)
+		req, err := http.NewRequest("GET", "/refresh", nil)
+		require.NoError(t, err)
+		w := httptest.NewRecorder()
+		handler(w, req)
+
+		// Should fail because we can't validate the token without an OIDC provider
+		assert.Equal(t, http.StatusUnauthorized, w.Code)
+	})
+
+	t.Run("token_refresh_response_structure", func(t *testing.T) {
+		mockAuthCtx := mocks.AuthenticationContext{}
+		mockCookieHandler := new(mocks.CookieHandler)
+		mockCookieHandler.EXPECT().RetrieveTokenValues(mock.Anything, mock.Anything).Return("", "", "", errors.New("no cookies"))
+		mockAuthCtx.EXPECT().CookieManager().Return(mockCookieHandler)
+		mockAuthCtx.EXPECT().GetHTTPClient().Return(&http.Client{})
+
+		handler := GetRefreshHandler(ctx, &mockAuthCtx)
+		req, err := http.NewRequest("GET", "/refresh", nil)
+		require.NoError(t, err)
+		w := httptest.NewRecorder()
+		handler(w, req)
+
+		// Verify JSON response structure
+		assert.Equal(t, "application/json", w.Header().Get("Content-Type"))
+		body := w.Body.String()
+		assert.Contains(t, body, "status")
+		assert.Contains(t, body, "message")
+	})
+
+	_ = cookieManager // silence unused variable warning in test
+}
+
+func TestWriteRefreshResponse(t *testing.T) {
+	t.Run("success_response", func(t *testing.T) {
+		w := httptest.NewRecorder()
+		writeRefreshResponse(w, http.StatusOK, "ok", "Token is still valid", 1234567890)
+
+		assert.Equal(t, http.StatusOK, w.Code)
+		body := w.Body.String()
+		assert.Contains(t, body, `"status":"ok"`)
+		assert.Contains(t, body, `"message":"Token is still valid"`)
+		assert.Contains(t, body, `"expires_at":1234567890`)
+	})
+
+	t.Run("error_response", func(t *testing.T) {
+		w := httptest.NewRecorder()
+		writeRefreshResponse(w, http.StatusUnauthorized, "unauthenticated", "No valid tokens found", 0)
+
+		assert.Equal(t, http.StatusUnauthorized, w.Code)
+		body := w.Body.String()
+		assert.Contains(t, body, `"status":"unauthenticated"`)
+		assert.Contains(t, body, `"message":"No valid tokens found"`)
+	})
+
+	t.Run("refreshed_response", func(t *testing.T) {
+		w := httptest.NewRecorder()
+		writeRefreshResponse(w, http.StatusOK, "refreshed", "Tokens successfully refreshed", 9999999999)
+
+		assert.Equal(t, http.StatusOK, w.Code)
+		body := w.Body.String()
+		assert.Contains(t, body, `"status":"refreshed"`)
+		assert.Contains(t, body, `"message":"Tokens successfully refreshed"`)
+		assert.Contains(t, body, `"expires_at":9999999999`)
+	})
+}

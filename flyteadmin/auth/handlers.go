@@ -76,6 +76,143 @@ func RegisterHandlers(ctx context.Context, handler interfaces.HandlerRegisterer,
 
 	// These endpoints require authentication
 	handler.HandleFunc("/logout", GetLogoutEndpointHandler(ctx, authCtx, pluginRegistry))
+
+	// Background token refresh endpoint - allows frontend to silently refresh tokens before expiry
+	handler.HandleFunc("/refresh", GetRefreshHandler(ctx, authCtx))
+}
+
+// TokenRefreshResponse is the JSON response returned by the /refresh endpoint
+type TokenRefreshResponse struct {
+	// Status indicates whether the token refresh was successful
+	Status string `json:"status"`
+	// Message provides additional information about the refresh operation
+	Message string `json:"message,omitempty"`
+	// ExpiresAt indicates when the current token expires (Unix timestamp)
+	ExpiresAt int64 `json:"expires_at,omitempty"`
+}
+
+// GetRefreshHandler returns a handler that allows the frontend to silently refresh tokens
+// before they expire. This enables background token refresh to prevent session interruptions.
+// The endpoint returns a JSON response indicating whether tokens were refreshed.
+func GetRefreshHandler(ctx context.Context, authCtx interfaces.AuthenticationContext) http.HandlerFunc {
+	return func(writer http.ResponseWriter, request *http.Request) {
+		ctx = context.WithValue(ctx, oauth2.HTTPClient, authCtx.GetHTTPClient())
+		writer.Header().Set("Content-Type", "application/json")
+
+		// Retrieve tokens from cookies
+		idToken, accessToken, refreshToken, err := authCtx.CookieManager().RetrieveTokenValues(ctx, request)
+		if err != nil {
+			logger.Debugf(ctx, "Failed to retrieve tokens from request: %s", err)
+			writeRefreshResponse(writer, http.StatusUnauthorized, "unauthenticated", "No valid tokens found", 0)
+			return
+		}
+
+		// Parse and validate the ID token to check expiry
+		parsedIDToken, err := ParseIDTokenAndValidate(ctx, authCtx.Options().UserAuth.OpenID.ClientID, idToken, authCtx.OidcProvider())
+
+		// Get the grace period from config
+		gracePeriod := authCtx.Options().UserAuth.TokenRefreshGracePeriod.Duration
+		if gracePeriod == 0 {
+			gracePeriod = 5 * time.Minute // Default to 5 minutes if not configured
+		}
+
+		var tokenExpiry time.Time
+		if parsedIDToken != nil {
+			tokenExpiry = parsedIDToken.Expiry
+		}
+
+		// Check if token is expired or will expire within the grace period
+		needsRefresh := false
+		if err != nil && errors.IsCausedBy(err, ErrTokenExpired) {
+			needsRefresh = true
+			logger.Debugf(ctx, "Token is expired, will attempt refresh")
+		} else if err != nil {
+			// Token validation failed for a reason other than expiry
+			logger.Infof(ctx, "Token validation failed: %s", err)
+			writeRefreshResponse(writer, http.StatusUnauthorized, "invalid", "Token validation failed", 0)
+			return
+		} else if !tokenExpiry.IsZero() && time.Now().Add(gracePeriod).After(tokenExpiry) {
+			needsRefresh = true
+			logger.Debugf(ctx, "Token will expire within grace period, will attempt refresh")
+		}
+
+		// If no refresh needed, return success with current expiry
+		if !needsRefresh {
+			var expiresAt int64
+			if !tokenExpiry.IsZero() {
+				expiresAt = tokenExpiry.Unix()
+			}
+			writeRefreshResponse(writer, http.StatusOK, "ok", "Token is still valid", expiresAt)
+			return
+		}
+
+		// Check if we have a refresh token
+		if len(refreshToken) == 0 {
+			logger.Infof(ctx, "No refresh token available, cannot refresh")
+			writeRefreshResponse(writer, http.StatusUnauthorized, "no_refresh_token", "No refresh token available", 0)
+			return
+		}
+
+		// Attempt to refresh the token
+		logger.Debugf(ctx, "Attempting to refresh tokens")
+		newToken, err := GetRefreshedToken(ctx, authCtx.OAuth2ClientConfig(GetPublicURL(ctx, request, authCtx.Options())), accessToken, refreshToken)
+		if err != nil {
+			logger.Infof(ctx, "Failed to refresh tokens: %s", err)
+			writeRefreshResponse(writer, http.StatusUnauthorized, "refresh_failed", "Failed to refresh tokens", 0)
+			return
+		}
+
+		// Save the new tokens to cookies
+		err = authCtx.CookieManager().SetTokenCookies(ctx, writer, newToken)
+		if err != nil {
+			logger.Errorf(ctx, "Failed to set token cookies: %s", err)
+			writeRefreshResponse(writer, http.StatusInternalServerError, "error", "Failed to save new tokens", 0)
+			return
+		}
+
+		// Query and update user info with the new access token
+		userInfo, err := QueryUserInfoUsingAccessToken(ctx, request, authCtx, newToken.AccessToken)
+		if err != nil {
+			logger.Infof(ctx, "Failed to query user info after refresh: %s", err)
+			// Continue anyway - the tokens are refreshed, just user info update failed
+		} else {
+			err = authCtx.CookieManager().SetUserInfoCookie(ctx, writer, userInfo)
+			if err != nil {
+				logger.Infof(ctx, "Failed to set user info cookie after refresh: %s", err)
+				// Continue anyway
+			}
+		}
+
+		// Calculate new token expiry
+		var newExpiresAt int64
+		if newToken.Extra("id_token") != nil {
+			if newIDToken, ok := newToken.Extra("id_token").(string); ok {
+				if parsedNewIDToken, err := ParseIDTokenAndValidate(ctx, authCtx.Options().UserAuth.OpenID.ClientID, newIDToken, authCtx.OidcProvider()); err == nil && parsedNewIDToken != nil {
+					newExpiresAt = parsedNewIDToken.Expiry.Unix()
+				}
+			}
+		}
+		if newExpiresAt == 0 && !newToken.Expiry.IsZero() {
+			newExpiresAt = newToken.Expiry.Unix()
+		}
+
+		logger.Debugf(ctx, "Tokens successfully refreshed")
+		writeRefreshResponse(writer, http.StatusOK, "refreshed", "Tokens successfully refreshed", newExpiresAt)
+	}
+}
+
+// writeRefreshResponse writes a JSON response for the refresh endpoint
+func writeRefreshResponse(writer http.ResponseWriter, statusCode int, status, message string, expiresAt int64) {
+	writer.WriteHeader(statusCode)
+	response := TokenRefreshResponse{
+		Status:    status,
+		Message:   message,
+		ExpiresAt: expiresAt,
+	}
+	if err := json.NewEncoder(writer).Encode(response); err != nil {
+		// If we can't encode the response, log it but don't try to write another response
+		// as we've already set the status code
+	}
 }
 
 // Look for access token and refresh token, if both are present and the access token is expired, then attempt to

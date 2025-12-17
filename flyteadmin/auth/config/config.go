@@ -77,6 +77,7 @@ var (
 				Domain:         "",
 				SameSitePolicy: SameSiteDefaultMode,
 			},
+			TokenRefreshGracePeriod: config.Duration{Duration: 5 * time.Minute},
 		},
 		AppAuth: OAuth2Options{
 			ExternalAuthServer: ExternalAuthorizationServer{
@@ -234,6 +235,10 @@ type UserAuthConfig struct {
 	CookieBlockKeySecretName string         `json:"cookieBlockKeySecretName" pflag:",OPTIONAL: Secret name to use for cookie block key."`
 	CookieSetting            CookieSettings `json:"cookieSetting" pflag:", settings used by cookies created for user auth"`
 	IDPQueryParameter        string         `json:"idpQueryParameter" pflag:", idp query parameter used for selecting a particular IDP for doing user authentication. Eg: for Okta passing idp=<IDP-ID> forces the authentication to happen with IDP-ID"`
+
+	// TokenRefreshGracePeriod defines the amount of time before token expiry that a refresh should be attempted.
+	// This allows for proactive token refresh before the token actually expires.
+	TokenRefreshGracePeriod config.Duration `json:"tokenRefreshGracePeriod" pflag:",OPTIONAL: Duration before token expiry to attempt refresh. Defaults to 5 minutes."`
 }
 
 //go:generate enumer --type=SameSite --trimprefix=SameSite -json
